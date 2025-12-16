@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -6,59 +6,120 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { Clock, ChefHat, CheckCircle2, DollarSign, Package, RotateCcw } from "lucide-react";
-import { useRestaurant } from "@/contexts/RestaurantContext";
 import { useToast } from "@/hooks/use-toast";
+import { kitchenAPI } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-const KitchenView = () => {
-  const { tableOrders, updateOrderKitchenStatus, dispatchedOrders, resumeDispatchedOrder } = useRestaurant();
+interface OrderItem {
+  id: string;
+  name: string;
+  quantity: number;
+  price: number;
+  total: number;
+  category: string;
+  kitchen_status: string;
+}
+
+interface Order {
+  id: string;
+  table_id: string;
+  table_number: number;
+  status: string;
+  total: number;
+  created_at: string;
+  updated_at: string;
+  is_direct_sale: boolean;
+  items: OrderItem[];
+  dispatchedAt?: string;
+}
+
+const KitchenViewSimple = () => {
   const { toast } = useToast();
+  const [activeOrders, setActiveOrders] = useState<Order[]>([]);
+  const [dispatchedOrders, setDispatchedOrders] = useState<Order[]>([]);
+  const [loading, setLoading] = useState(true);
 
-  // Obtener todas las comandas activas (sin las listas)
-  const activeOrders = Object.values(tableOrders);
+  useEffect(() => {
+    loadOrders();
+    // Actualizar cada 30 segundos
+    const interval = setInterval(loadOrders, 30000);
+    return () => clearInterval(interval);
+  }, []);
 
-  // Función para obtener el estado general de la comanda
-  const getOrderKitchenStatus = (order: any) => {
-    const foodItems = order.items.filter((item: any) => item.category === "Comida");
-    if (foodItems.length === 0) return null;
-
-    if (foodItems.every((item: any) => item.kitchenStatus === "ready")) return "ready";
-    if (foodItems.some((item: any) => item.kitchenStatus === "preparing")) return "preparing";
-    return "pending";
+  const loadOrders = async () => {
+    try {
+      const [active, dispatched] = await Promise.all([
+        kitchenAPI.getActiveOrders(),
+        kitchenAPI.getDispatchedOrders(),
+      ]);
+      setActiveOrders(active);
+      setDispatchedOrders(dispatched);
+    } catch (error) {
+      console.error('Error al cargar comandas:', error);
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const handleStartPreparing = (tableId: string, tableNumber: number) => {
-    updateOrderKitchenStatus(tableId, "preparing");
-    toast({
-      title: "🔥 Preparación iniciada",
-      description: `Comanda Mesa ${tableNumber} en preparación`,
-    });
+  const handleStartPreparing = async (orderId: string, tableNumber: number) => {
+    try {
+      await kitchenAPI.updateKitchenStatus(orderId, 'preparing');
+      await loadOrders();
+      toast({
+        title: "🔥 Preparación iniciada",
+        description: `Comanda Mesa ${tableNumber} en preparación`,
+      });
+    } catch (error) {
+      toast({
+        title: "Error",
+        description: "No se pudo iniciar la preparación",
+        variant: "destructive",
+      });
+    }
   };
 
-  const handleMarkReady = (tableId: string, tableNumber: number) => {
-    updateOrderKitchenStatus(tableId, "ready");
-    toast({
-      title: "✅ Comanda lista y despachada",
-      description: `Mesa ${tableNumber} ha sido despachada`,
-    });
+  const handleMarkReady = async (orderId: string, tableNumber: number) => {
+    try {
+      await kitchenAPI.updateKitchenStatus(orderId, 'ready');
+      await loadOrders();
+      toast({
+        title: "✅ Comanda lista y despachada",
+        description: `Mesa ${tableNumber} ha sido despachada`,
+      });
+    } catch (error) {
+      toast({
+        title: "Error",
+        description: "No se pudo marcar como lista",
+        variant: "destructive",
+      });
+    }
   };
 
-  const handleResumeOrder = (dispatchedOrder: any) => {
-    resumeDispatchedOrder(dispatchedOrder.id);
-    toast({
-      title: "↩️ Comanda retomada",
-      description: `Mesa ${dispatchedOrder.tableNumber} volvió a Preparando`,
-    });
+  const handleResumeOrder = async (orderId: string, tableNumber: number) => {
+    try {
+      await kitchenAPI.resumeOrder(orderId);
+      await loadOrders();
+      toast({
+        title: "↩️ Comanda retomada",
+        description: `Mesa ${tableNumber} volvió a Preparando`,
+      });
+    } catch (error) {
+      toast({
+        title: "Error",
+        description: "No se pudo retomar la comanda",
+        variant: "destructive",
+      });
+    }
   };
 
-  const formatTime = (date: Date) => {
+  const formatTime = (date: string) => {
     return new Date(date).toLocaleTimeString('es-ES', {
       hour: '2-digit',
       minute: '2-digit'
     });
   };
 
-  const getTimeElapsed = (date: Date) => {
+  const getTimeElapsed = (date: string) => {
     const minutes = Math.floor((Date.now() - new Date(date).getTime()) / 60000);
     if (minutes < 60) return `${minutes} min`;
     const hours = Math.floor(minutes / 60);
@@ -66,26 +127,34 @@ const KitchenView = () => {
     return `${hours}h ${remainingMinutes}min`;
   };
 
-  // Filtrar solo comandas activas con comida (excluir las que están "ready")
-  const ordersWithFood = activeOrders.filter(order => {
-    const hasFood = order.items.some(item => item.category === "Comida");
-    const status = getOrderKitchenStatus(order);
-    return hasFood && status !== "ready";
-  });
-
-  // Estadísticas
-  const stats = {
-    pending: ordersWithFood.filter(order => getOrderKitchenStatus(order) === "pending").length,
-    preparing: ordersWithFood.filter(order => getOrderKitchenStatus(order) === "preparing").length,
-    dispatched: dispatchedOrders.length,
-    totalOrders: ordersWithFood.length,
+  const getOrderKitchenStatus = (order: Order) => {
+    const foodItems = order.items.filter(item => item.category === "Comida");
+    if (foodItems.length === 0) return null;
+    if (foodItems.every(item => item.kitchen_status === "ready")) return "ready";
+    if (foodItems.some(item => item.kitchen_status === "preparing")) return "preparing";
+    return "pending";
   };
+
+  const stats = {
+    pending: activeOrders.filter(order => getOrderKitchenStatus(order) === "pending").length,
+    preparing: activeOrders.filter(order => getOrderKitchenStatus(order) === "preparing").length,
+    dispatched: dispatchedOrders.length,
+    totalOrders: activeOrders.length,
+  };
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center h-screen">
+        <p className="text-lg">Cargando comandas...</p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-3xl font-bold text-foreground">Cocina</h2>
+          <h2 className="text-3xl font-bold text-foreground">🔥 Cocina</h2>
           <p className="text-muted-foreground">Comandas activas por mesa</p>
         </div>
       </div>
@@ -133,7 +202,7 @@ const KitchenView = () => {
           Comandas en Proceso
         </h3>
 
-        {ordersWithFood.length === 0 ? (
+        {activeOrders.length === 0 ? (
           <Card>
             <CardContent className="flex flex-col items-center justify-center py-12 text-muted-foreground">
               <ChefHat className="h-16 w-16 mb-4 opacity-50" />
@@ -143,14 +212,14 @@ const KitchenView = () => {
           </Card>
         ) : (
           <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {ordersWithFood.map((order) => {
+            {activeOrders.map((order) => {
               const foodItems = order.items.filter(item => item.category === "Comida");
-              const timeElapsed = Math.floor((Date.now() - new Date(order.createdAt).getTime()) / 60000);
+              const timeElapsed = Math.floor((Date.now() - new Date(order.created_at).getTime()) / 60000);
               const kitchenStatus = getOrderKitchenStatus(order);
               
               return (
                 <Card 
-                  key={order.tableId} 
+                  key={order.id} 
                   className={cn(
                     "transition-all hover:shadow-lg border-2",
                     kitchenStatus === "preparing" && "border-blue-500/50 bg-blue-50",
@@ -159,7 +228,9 @@ const KitchenView = () => {
                 >
                   <CardHeader>
                     <div className="flex items-center justify-between">
-                      <CardTitle className="text-2xl">Mesa {order.tableNumber || "X"}</CardTitle>
+                      <CardTitle className="text-2xl">
+                        Mesa {order.is_direct_sale ? "X" : order.table_number}
+                      </CardTitle>
                       <Badge 
                         className={cn(
                           "text-base px-3 py-1",
@@ -191,7 +262,7 @@ const KitchenView = () => {
                                   </p>
                                 </div>
                                 <div className="text-right">
-                                  <p className="font-bold text-primary">${item.total.toFixed(2)}</p>
+                                  <p className="font-bold text-primary">${Number(item.total).toFixed(2)}</p>
                                 </div>
                               </div>
                             </Card>
@@ -211,7 +282,7 @@ const KitchenView = () => {
                         <span className="text-sm font-medium">Total comanda:</span>
                         <span className="font-bold text-primary flex items-center gap-1">
                           <DollarSign className="h-4 w-4" />
-                          {order.total.toFixed(2)}
+                          {Number(order.total).toFixed(2)}
                         </span>
                       </div>
                     </div>
@@ -223,7 +294,7 @@ const KitchenView = () => {
                         <Button 
                           className="w-full bg-blue-600 hover:bg-blue-700"
                           size="lg"
-                          onClick={() => handleStartPreparing(order.tableId, order.tableNumber)}
+                          onClick={() => handleStartPreparing(order.id, order.table_number)}
                         >
                           <ChefHat className="mr-2 h-5 w-5" />
                           Iniciar Preparación
@@ -234,7 +305,7 @@ const KitchenView = () => {
                         <Button 
                           className="w-full bg-green-600 hover:bg-green-700"
                           size="lg"
-                          onClick={() => handleMarkReady(order.tableId, order.tableNumber)}
+                          onClick={() => handleMarkReady(order.id, order.table_number)}
                         >
                           <CheckCircle2 className="mr-2 h-5 w-5" />
                           Marcar como Lista y Despachar
@@ -292,7 +363,7 @@ const KitchenView = () => {
             ) : (
               <div className="space-y-4">
                 {dispatchedOrders.map((order) => {
-                  const foodItems = order.items.filter((item: any) => item.category === "Comida");
+                  const foodItems = order.items.filter((item: OrderItem) => item.category === "Comida");
                   
                   return (
                     <Card key={order.id} className="border-2 border-green-500/30 bg-green-50/50">
@@ -300,17 +371,17 @@ const KitchenView = () => {
                         <div className="flex items-center justify-between">
                           <div>
                             <CardTitle className="text-xl flex items-center gap-2">
-                              Mesa {order.tableNumber || "X"}
+                              Mesa {order.is_direct_sale ? "X" : order.table_number}
                               <Badge className="bg-green-600">Despachada</Badge>
                             </CardTitle>
                             <CardDescription className="mt-1">
                               <div className="flex items-center gap-3 text-sm">
                                 <span className="flex items-center gap-1">
                                   <Clock className="h-3 w-3" />
-                                  {formatTime(order.dispatchedAt)}
+                                  {order.dispatchedAt && formatTime(order.dispatchedAt)}
                                 </span>
                                 <span className="text-muted-foreground">
-                                  Hace {getTimeElapsed(order.dispatchedAt)}
+                                  {order.dispatchedAt && `Hace ${getTimeElapsed(order.dispatchedAt)}`}
                                 </span>
                               </div>
                             </CardDescription>
@@ -318,7 +389,7 @@ const KitchenView = () => {
                           <Button
                             variant="outline"
                             size="sm"
-                            onClick={() => handleResumeOrder(order)}
+                            onClick={() => handleResumeOrder(order.id, order.table_number)}
                             className="border-blue-600 text-blue-600 hover:bg-blue-50"
                           >
                             <RotateCcw className="h-4 w-4 mr-1" />
@@ -330,7 +401,7 @@ const KitchenView = () => {
                         <div>
                           <p className="text-sm font-medium mb-2">Platos:</p>
                           <div className="space-y-2">
-                            {foodItems.map((item: any) => (
+                            {foodItems.map((item: OrderItem) => (
                               <div 
                                 key={item.id} 
                                 className="flex items-center justify-between p-2 bg-white rounded border"
@@ -341,7 +412,7 @@ const KitchenView = () => {
                                     Cant: {item.quantity}
                                   </p>
                                 </div>
-                                <p className="font-bold text-primary">${item.total.toFixed(2)}</p>
+                                <p className="font-bold text-primary">${Number(item.total).toFixed(2)}</p>
                               </div>
                             ))}
                           </div>
@@ -353,7 +424,7 @@ const KitchenView = () => {
                           <span className="font-semibold">Total:</span>
                           <span className="text-xl font-bold text-primary flex items-center gap-1">
                             <DollarSign className="h-5 w-5" />
-                            {order.total.toFixed(2)}
+                            {Number(order.total).toFixed(2)}
                           </span>
                         </div>
                       </CardContent>
@@ -369,4 +440,4 @@ const KitchenView = () => {
   );
 };
 
-export default KitchenView;
+export default KitchenViewSimple;

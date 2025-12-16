@@ -121,13 +121,15 @@ router.post('/:tableId/order/items', async (req, res) => {
       return res.status(400).json({ error: 'Stock insuficiente' });
     }
     
+    // Buscar orden activa O lista para pagar
     let orderResult = await pool.query(
-      'SELECT * FROM table_orders WHERE table_id=$1 AND status=$2 LIMIT 1',
-      [tableId, 'active']
+      'SELECT * FROM table_orders WHERE table_id=$1 AND status IN ($2, $3) ORDER BY created_at DESC LIMIT 1',
+      [tableId, 'active', 'ready_to_pay']
     );
     
     let order;
     if (orderResult.rows.length === 0) {
+      // Crear nueva orden
       const newOrderResult = await pool.query(
         'INSERT INTO table_orders (table_id, table_number, status, total) VALUES ($1, $2, $3, $4) RETURNING *',
         [tableId, table_number, 'active', 0]
@@ -135,6 +137,15 @@ router.post('/:tableId/order/items', async (req, res) => {
       order = newOrderResult.rows[0];
     } else {
       order = orderResult.rows[0];
+      
+      // Si estaba "ready_to_pay", cambiar de vuelta a "active"
+      if (order.status === 'ready_to_pay') {
+        await pool.query(
+          'UPDATE table_orders SET status=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2',
+          ['active', order.id]
+        );
+        order.status = 'active';
+      }
     }
     
     const total = price * quantity;
@@ -171,12 +182,12 @@ router.delete('/:tableId/order/items/:itemId', async (req, res) => {
   
   try {
     const itemResult = await pool.query(
-      `SELECT oi.*, to.id as order_id 
-       FROM order_items oi 
-       JOIN table_orders to ON oi.order_id = to.id 
-       WHERE oi.id=$1 AND to.table_id=$2 AND to.status IN ('active', 'ready_to_pay')`,
-      [itemId, tableId]
-    );
+  `SELECT oi.*, tord.id as order_id 
+   FROM order_items oi 
+   JOIN table_orders tord ON oi.order_id = tord.id 
+   WHERE oi.id=$1 AND tord.table_id=$2 AND tord.status IN ('active', 'ready_to_pay')`,
+  [itemId, tableId]
+);
     
     if (itemResult.rows.length === 0) {
       return res.status(404).json({ error: 'Item no encontrado' });
@@ -184,6 +195,7 @@ router.delete('/:tableId/order/items/:itemId', async (req, res) => {
     
     const item = itemResult.rows[0];
     
+    // Devolver al inventario solo si tiene inventory_item_id
     if (item.inventory_item_id) {
       await pool.query(
         'UPDATE inventory SET quantity = quantity + $1, updated_at=CURRENT_TIMESTAMP WHERE id=$2',
@@ -191,18 +203,22 @@ router.delete('/:tableId/order/items/:itemId', async (req, res) => {
       );
     }
     
+    // Actualizar total de la orden
     await pool.query(
       'UPDATE table_orders SET total = total - $1, updated_at=CURRENT_TIMESTAMP WHERE id=$2',
       [item.total, item.order_id]
     );
     
+    // Eliminar el item
     await pool.query('DELETE FROM order_items WHERE id=$1', [itemId]);
     
+    // Verificar si quedan items
     const itemsLeft = await pool.query(
       'SELECT COUNT(*) FROM order_items WHERE order_id=$1',
       [item.order_id]
     );
     
+    // Si no quedan items, eliminar la orden y liberar mesa
     if (parseInt(itemsLeft.rows[0].count) === 0) {
       await pool.query('DELETE FROM table_orders WHERE id=$1', [item.order_id]);
       await pool.query(
@@ -311,6 +327,125 @@ router.delete('/:tableId/order', async (req, res) => {
   } catch (error) {
     console.error('Error al cancelar orden:', error);
     res.status(500).json({ error: 'Error al cancelar orden' });
+  }
+});
+
+// POST - Asignar reserva a mesa
+router.post('/:tableId/assign-reservation', async (req, res) => {
+  const client = await pool.connect();
+  
+  try {
+    await client.query('BEGIN');
+    
+    const { tableId } = req.params;
+    const { reservationId } = req.body;
+    
+    console.log('Asignando reserva:', reservationId, 'a mesa:', tableId);
+    
+    // Obtener info de la mesa
+    const tableInfo = await client.query(
+      'SELECT table_number, status FROM tables WHERE id=$1',
+      [tableId]
+    );
+    
+    if (tableInfo.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Mesa no encontrada' });
+    }
+    
+    if (tableInfo.rows[0].status !== 'available') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'La mesa no está disponible' });
+    }
+    
+    const tableNumber = tableInfo.rows[0].table_number;
+    
+    // Obtener información de la reserva
+    const reservationResult = await client.query(
+      'SELECT * FROM reservations WHERE id=$1',
+      [reservationId]
+    );
+    
+    if (reservationResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Reserva no encontrada' });
+    }
+    
+    const reservation = reservationResult.rows[0];
+    
+    // Crear la orden para la mesa
+    const orderResult = await client.query(
+      `INSERT INTO table_orders (table_id, table_number, status, reservation_id, customer_name, total)
+       VALUES ($1, $2, 'active', $3, $4, 0)
+       RETURNING *`,
+      [tableId, tableNumber, reservationId, reservation.customer_name]
+    );
+    
+    const orderId = orderResult.rows[0].id;
+    
+    // Obtener items de la reserva
+    const reservationItemsResult = await client.query(
+      'SELECT * FROM reservation_items WHERE reservation_id=$1',
+      [reservationId]
+    );
+    
+    console.log('Items de reserva:', reservationItemsResult.rows.length);
+    
+    // Copiar items de la reserva a la orden
+    // NOTA: NO descontamos inventario porque ya se descontó al agregar a la reserva
+    for (const item of reservationItemsResult.rows) {
+      // Obtener categoría del inventario
+      const categoryResult = await client.query(
+        'SELECT category FROM inventory WHERE id=$1',
+        [item.inventory_id]
+      );
+      
+      const category = categoryResult.rows[0]?.category || 'Comida';
+      
+      await client.query(
+        `INSERT INTO order_items 
+         (order_id, inventory_item_id, name, category, quantity, price, total)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [orderId, item.inventory_id, item.product_name, category, item.quantity, item.price, item.total]
+      );
+    }
+    
+    // Actualizar total de la orden
+    await client.query(
+      `UPDATE table_orders 
+       SET total = (SELECT COALESCE(SUM(total), 0) FROM order_items WHERE order_id=$1)
+       WHERE id=$1`,
+      [orderId]
+    );
+    
+    // Marcar reserva como completada
+    await client.query(
+      `UPDATE reservations SET status='completed', updated_at=CURRENT_TIMESTAMP WHERE id=$1`,
+      [reservationId]
+    );
+    
+    // Marcar mesa como ocupada
+    await client.query(
+      `UPDATE tables SET status='occupied', updated_at=CURRENT_TIMESTAMP WHERE id=$1`,
+      [tableId]
+    );
+    
+    await client.query('COMMIT');
+    
+    console.log('Reserva asignada exitosamente');
+    
+    res.json({
+      message: 'Reserva asignada exitosamente',
+      order: orderResult.rows[0],
+      itemsCount: reservationItemsResult.rows.length
+    });
+    
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Error al asignar reserva a mesa:', error);
+    res.status(500).json({ error: 'Error al asignar reserva a mesa: ' + error.message });
+  } finally {
+    client.release();
   }
 });
 
